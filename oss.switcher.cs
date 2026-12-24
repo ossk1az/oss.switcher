@@ -6,6 +6,8 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows.Automation;
+using System.Windows.Automation.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -336,25 +338,37 @@ static class Program
         if (cls == "ConsoleWindowClass" || cls == "CASCADIA_HOSTING_WINDOW_CLASS" || cls == "mintty" || cls == "PuTTY")
             return false;
 
+        // Сначала читаем выделение напрямую, минуя буфер обмена.
+        string text = Selection.Read();
+        // Копию по Ctrl+C делает сама программа, и скрыть её от журнала нельзя.
+        // Поэтому при включённом журнале этот запасной способ не используем.
+        if (text.Length == 0 && ClipboardHistoryOn()) return false;
+
         DataObject saved = SaveClipboard();
-        uint sequence = Native.GetClipboardSequenceNumber();
         if (IsDown(Native.VK_SHIFT))
             Send(Key(0xA0, true), Key(0xA1, true)); // иначе получится Ctrl+Shift+C
-        SendCtrl('C');
-        for (int i = 0; i < 40 && Native.GetClipboardSequenceNumber() == sequence; i++) Thread.Sleep(10);
-        if (Native.GetClipboardSequenceNumber() == sequence) return false; // ничего не выделено
+
+        bool copied = false;
+        if (text.Length == 0)
+        {
+            uint sequence = Native.GetClipboardSequenceNumber();
+            SendCtrl('C');
+            for (int i = 0; i < 40 && Native.GetClipboardSequenceNumber() == sequence; i++) Thread.Sleep(10);
+            if (Native.GetClipboardSequenceNumber() == sequence) return false; // ничего не выделено
+            copied = true;
+            Thread.Sleep(30);
+        }
 
         bool done = false;
         try
         {
-            Thread.Sleep(30);
-            string text = Clipboard.GetText();
+            if (copied) text = Clipboard.GetText();
             if (text.Length > 0)
             {
                 IntPtr from = Layouts.Detect(text, CurrentLayout(window));
                 IntPtr to = Layouts.Next(from);
                 string result = Layouts.Convert(text, from, to);
-                Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText, result), true, 5, 20);
+                Clipboard.SetDataObject(HideFromHistory(new DataObject(DataFormats.UnicodeText, result)), true, 5, 20);
                 SendCtrl('V');
                 SetLayout(window, to);
                 if (result.Length <= MaxBuffer && result.IndexOfAny(new[] { '\r', '\n', '\t' }) < 0)
@@ -368,13 +382,36 @@ static class Program
         catch (ExternalException) { } // буфер обмена занят другой программой
         try
         {
-            if (saved != null) Clipboard.SetDataObject(saved, true, 5, 20);
+            // Прежнее содержимое в журнале уже есть, второй раз его туда не пишем.
+            if (saved != null) Clipboard.SetDataObject(HideFromHistory(saved), true, 5, 20);
             else Clipboard.Clear();
         }
         catch (ExternalException) { }
         return done;
     }
 
+    // Стандартные метки Windows: не показывать в журнале (Win+V) и не синхронизировать.
+    static DataObject HideFromHistory(DataObject data)
+    {
+        foreach (string format in new[] { "ExcludeClipboardContentFromMonitorProcessing",
+                                          "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard" })
+            data.SetData(format, new System.IO.MemoryStream(new byte[4])); // DWORD 0
+        return data;
+    }
+
+    static bool ClipboardHistoryOn()
+    {
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Clipboard"))
+        {
+            if (key == null) return false;
+            foreach (string name in new[] { "EnableClipboardHistory", "EnableCloudClipboard" })
+            {
+                object value = key.GetValue(name);
+                if (value is int && (int)value != 0) return true;
+            }
+            return false;
+        }
+    }
     // После этого повторный Caps Lock вернёт текст обратно.
     static void Remember(string text, IntPtr layout, IntPtr window)
     {
@@ -474,6 +511,42 @@ static class Program
     static void Send(params Native.INPUT[] input)
     {
         Native.SendInput((uint)input.Length, input, Marshal.SizeOf(typeof(Native.INPUT)));
+    }
+}
+
+// Чтение выделенного текста через UI Automation, без буфера обмена.
+static class Selection
+{
+    public static string Read()
+    {
+        // Чужая программа может зависнуть, поэтому ждём ответа ограниченное время.
+        string text = "";
+        var thread = new Thread(delegate ()
+        {
+            try { text = ReadFrom(AutomationElement.FocusedElement); }
+            catch (Exception) { } // программа не поддерживает UI Automation
+        });
+        thread.IsBackground = true;
+        thread.Start();
+        return thread.Join(700) ? text : "";
+    }
+
+    public static string ReadFrom(AutomationElement element)
+    {
+        // Текст может отдавать не сам элемент с фокусом, а его родитель.
+        for (int depth = 0; element != null && depth < 5; depth++)
+        {
+            object pattern;
+            if (element.TryGetCurrentPattern(TextPattern.Pattern, out pattern))
+            {
+                TextPatternRange[] ranges = ((TextPattern)pattern).GetSelection();
+                string text = ranges.Length == 1 ? ranges[0].GetText(-1) : "";
+                if (text.Length > 0)
+                    return text.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", "\r\n");
+            }
+            element = TreeWalker.ControlViewWalker.GetParent(element);
+        }
+        return "";
     }
 }
 
