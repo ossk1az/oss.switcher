@@ -29,7 +29,7 @@ static class Program
     static bool maybeSelection;     // было действие, похожее на выделение текста
 
     static volatile bool enabled = true;
-    static bool capsHeld, capsOn;
+    static bool capsHeld;
     static Native.POINT mouseDown;
     static uint lastClickTime;
     static Native.HookProc keyProc, mouseProc; // ссылки держим, чтобы их не собрал GC
@@ -48,12 +48,8 @@ static class Program
             ui.CreateControl();
             IntPtr handle = ui.Handle; // создаём окно в этом потоке для BeginInvoke
 
-            capsOn = Control.IsKeyLocked(Keys.CapsLock);
-            if (capsOn)
-            {
+            if (Control.IsKeyLocked(Keys.CapsLock))
                 Send(Key(Native.VK_CAPITAL, false), Key(Native.VK_CAPITAL, true));
-                capsOn = false;
-            }
 
             // Отдельный поток: пока мы ждём буфер обмена, хук не должен тормозить ввод.
             var hookThread = new Thread(HookThread);
@@ -188,11 +184,7 @@ static class Program
             return ours;
         }
         if (capsHeld) return true; // автоповтор при удержании
-        if (!enabled || IsDown(Native.VK_CONTROL))
-        {
-            capsOn = !capsOn;
-            return false;
-        }
+        if (!enabled || IsDown(Native.VK_CONTROL)) return false; // обычный Caps Lock
         capsHeld = true;
         bool wordOnly = IsDown(Native.VK_SHIFT);
         ui.BeginInvoke((MethodInvoker)delegate { Switch(wordOnly); });
@@ -232,7 +224,10 @@ static class Program
 
         IntPtr window = Native.GetForegroundWindow();
         IntPtr layout = CurrentLayout(window);
-        string s = Layouts.KeyToText(vk, k.scan, shift, capsOn, altGr, layout);
+        // Состояние Caps Lock спрашиваем у Windows: свой счётчик сбивается при автоповторе
+        // и когда Caps Lock нажат в окне, которое нам не видно.
+        bool caps = (Native.GetKeyState(Native.VK_CAPITAL) & 1) != 0;
+        string s = Layouts.KeyToText(vk, k.scan, shift, caps, altGr, layout);
         if (s.Length == 0 || char.IsControl(s[0]))
         {
             if (vk == 0x0D || vk == 0x09 || vk == 0x1B || vk == 0x2E) Reset(); // Enter, Tab, Esc, Delete
@@ -705,6 +700,7 @@ static class Native
     [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] public static extern short GetKeyState(int vk);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
